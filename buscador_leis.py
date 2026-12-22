@@ -3,7 +3,7 @@
 Uso:  python buscador_leis.py              abre o buscador no navegador
       python buscador_leis.py atualizar    baixa os textos de novo
 """
-import html, json, os, re, sqlite3, sys, urllib.error, urllib.request, webbrowser
+import html, json, os, re, sqlite3, sys, time, urllib.error, urllib.request, webbrowser
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -82,27 +82,48 @@ def buscar(q, norma):
     db.close()
     return [dict(zip(("norma", "num", "secao", "texto", "caminho"), l)) for l in linhas]
 
-MODELO = "gemini-3.8-flash"  # modelo com camada gratuita
+MODELOS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]  # principal e reserva (camada gratuita)
 ARQ_CHAVE = PASTA / "chave.txt"  # arquivo com só a chave (não vai para o GitHub)
+
+def lerchave():
+    bruto = ARQ_CHAVE.read_bytes()
+    for cod in ("utf-8-sig", "utf-16"):  # o PowerShell às vezes grava em UTF-16
+        try:
+            texto = bruto.decode(cod)
+            if texto.strip().isprintable():
+                return texto.strip().strip('"\'').removeprefix("GEMINI_API_KEY=")
+        except UnicodeError:
+            pass
+    return ""
 
 def ia(instrucao, pergunta):
     chave = os.environ.get("GEMINI_API_KEY") or (
-        ARQ_CHAVE.read_text().strip() if ARQ_CHAVE.exists() else "")
+        lerchave() if ARQ_CHAVE.exists() else "")
     if not chave:
         raise RuntimeError("Crie o arquivo chave.txt ao lado do programa, contendo só a chave.")
-    req = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{MODELO}:generateContent",
-        data=json.dumps({"system_instruction": {"parts": [{"text": instrucao}]},
-                         "contents": [{"parts": [{"text": pergunta}]}]}).encode(),
-        headers={"x-goog-api-key": chave, "content-type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            partes = json.load(r)["candidates"][0]["content"]["parts"]
-    except urllib.error.HTTPError as e:
-        if e.code == 429:
-            raise RuntimeError("Limite gratuito atingido. Aguarde e tente de novo.")
-        raise
-    return "".join(x.get("text", "") for x in partes if not x.get("thought"))
+    corpo = json.dumps({"system_instruction": {"parts": [{"text": instrucao}]},
+                        "contents": [{"parts": [{"text": pergunta}]}]}).encode()
+    ultimo = ""
+    for modelo in MODELOS:
+        for tentativa in range(3):
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent",
+                data=corpo, headers={"x-goog-api-key": chave, "content-type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    partes = json.load(r)["candidates"][0]["content"]["parts"]
+                return "".join(x.get("text", "") for x in partes if not x.get("thought"))
+            except urllib.error.HTTPError as e:
+                try:
+                    detalhe = json.load(e)["error"]["message"]
+                except Exception:
+                    detalhe = ""
+                ultimo = f"HTTP {e.code} do Gemini ({modelo}): {detalhe}"
+                if e.code in (500, 503, 504) and tentativa < 2:
+                    time.sleep(2 * (tentativa + 1))   # sobrecarga: espera e tenta de novo
+                    continue
+                break  # 429, 404 etc.: passa para o modelo de reserva
+    raise RuntimeError(ultimo + " — tente de novo em alguns minutos.")
 
 def perguntar(pergunta, norma):
     # 1) a IA traduz a pergunta em termos jurídicos; 2) busca local; 3) responde só com os artigos
